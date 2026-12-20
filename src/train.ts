@@ -314,17 +314,24 @@ export function service(
     last = '',
     active = false,
     startOpen = 1,
-    sliding = false
+    sliding = false,
+    currentSpeed = 0,
+    bufferedCallUntil = 0
   function call() {
-    if (active) return
+    if (active) {
+      bufferedCallUntil = performance.now() + 240
+      return
+    }
     startOpen = initial ? smooth((time - 2.45) / 1.4) : 1
     time = 0
     initial = false
     active = true
+    bufferedCallUntil = 0
     sound.chime()
   }
   function update(dt: number) {
     time += dt
+    if (!active && bufferedCallUntil > performance.now()) call()
     if ((initial && time > 32) || (!initial && time > 43)) call()
     let pos = 0,
       open = 0,
@@ -365,11 +372,12 @@ export function service(
     sliding = inMotion
     shared.doorLight.value =
       inMotion || stage === 'Doors closing' ? (Math.sin(time * 17.2) > 0 ? 3.4 : 0.18) : open === 1 ? 0.12 : 0.6
+    currentSpeed = speed
     sound.move(speed)
     train.position.x = shared.trainPos.value = pos
     for (const d of doors) d.position.x = d.userData.start + open * d.userData.side * doorTravel
     report(stage, sec)
     return active || inMotion
   }
-  return { call, update }
+  return { call, update, getSpeed: () => currentSpeed }
 }

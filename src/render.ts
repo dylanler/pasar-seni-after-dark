@@ -3,7 +3,7 @@ import { drawShadow } from './shadow'
 import { nightProbe } from './surfaces'
 import { shared } from './light'
 import { railY, streetY } from './layout'
-const exposure = 1.04
+const exposure = 1.08
 const levels = [streetY, railY, 0.01]
 const vertexShader = `varying vec2 st; void main(){st=uv;gl_Position=vec4(position.xy,0.,1.);}`
 const opts = { type: T.HalfFloatType }
@@ -58,6 +58,12 @@ const output = new T.Mesh(
       size: shared.resolution,
       near: { value: 0.1 },
       far: { value: 160 },
+      bloom: { value: 1.06 },
+      saturation: { value: 1.11 },
+      vignette: { value: 0.86 },
+      shadowTint: { value: new T.Color(0.93, 1.02, 1.08) },
+      highlightTint: { value: new T.Color(1.08, 1.0, 0.94) },
+      lightning: shared.lightning,
     },
     vertexShader,
     fragmentShader: `
@@ -68,7 +74,8 @@ const output = new T.Mesh(
     #endif
     uniform sampler2D src, glow, zbuffer;
     uniform vec2 size;
-    uniform float near,far;
+    uniform float near,far,bloom,saturation,vignette,lightning;
+    uniform vec3 shadowTint,highlightTint;
     varying vec2 st;
     float depth(vec2 uv){return near*far/(far-texture2D(zbuffer,uv).r*(far-near));}
     vec3 blur(float lod){
@@ -99,16 +106,17 @@ const output = new T.Mesh(
         #endif
         c*=1.-min(.54,occ*.115);
       }
-      vec3 halo=.119*blur(.25)+.155*blur(1.5)+.175*blur(3.)+.13*blur(4.7);
+      vec3 halo=(.119*blur(.25)+.155*blur(1.5)+.175*blur(3.)+.13*blur(4.7))*bloom;
       c+=halo;
-      // Split-tone night grade, retaining neutral highlights on signage.
+      c+=vec3(.028,.048,.085)*lightning;
+      // Split-tone cinematic Malaysian night grade, retaining neutral highlights on signage.
       float lum=dot(c,vec3(.2126,.7152,.0722));
-      c=mix(vec3(lum),c,1.09);
-      c*=mix(vec3(.95,1.025,1.062),vec3(1.06,.995,.954),smoothstep(.04,.87,lum));
+      c=mix(vec3(lum),c,saturation);
+      c*=mix(shadowTint,highlightTint,smoothstep(.04,.87,lum));
       vec2 v=st-.5;
-      c*=1.06-.89*dot(v,v);
+      c*=1.06-vignette*dot(v,v);
       c=sRGBTransferOETF(vec4(ACESFilmicToneMapping(max(c,vec3(0.))),1.)).rgb;
-      gl_FragColor=vec4(c+grain*.016,1.);
+      gl_FragColor=vec4(c+grain*.014,1.);
     }`,
   }),
 )
@@ -120,7 +128,9 @@ export function pipeline(canvas: HTMLCanvasElement) {
   const renderer = new T.WebGLRenderer({ canvas, powerPreference: 'high-performance' })
   renderer.toneMapping = T.ACESFilmicToneMapping
   renderer.toneMappingExposure = exposure
+  renderer.outputColorSpace = T.SRGBColorSpace
   renderer.autoClear = true
+  renderer.info.autoReset = false
   shared.probe.value = nightProbe(renderer).texture
   const gl = renderer.getContext()
   const isCPU = /swiftshader|llvmpipe/i.test(
@@ -128,28 +138,72 @@ export function pipeline(canvas: HTMLCanvasElement) {
   )
   let frame = 0,
     wasMoving = false
+  const maxDpr = Math.min(2, Math.max(1, window.devicePixelRatio || 1))
+  let activeDpr = isCPU ? 1 : maxDpr
+  let qualityTier: 'ultra' | 'high' | 'balanced' = activeDpr >= 1.5 ? 'ultra' : activeDpr >= 1.15 ? 'high' : 'balanced'
+  let avgFrameMs = 16.67
+  let overBudgetSec = 0
+  let underBudgetSec = 0
+  let lastDprChangeAt = 0
+  let lastDrawCalls = 0
+  let lastTriangles = 0
+
   // At 2x DPR the canvas already shades four samples per CSS pixel.
   const msaa = gl.getParameter(WebGL2RenderingContext.MAX_SAMPLES) >= 4
   if (!msaa) output.material.defines.SMOOTH_EDGES = 1
-  function resize() {
+  function applyResolution(ratio: number) {
     const w = innerWidth,
       h = innerHeight
-    const ratio = Math.min(2, Math.max(1, window.devicePixelRatio))
-    const samples = msaa && ratio < 1.75 ? 4 : 0
+    activeDpr = Math.max(0.85, Math.min(2, ratio))
+    qualityTier = activeDpr >= 1.45 ? 'ultra' : activeDpr >= 1.15 ? 'high' : 'balanced'
+    const samples = msaa && activeDpr < 1.75 && qualityTier !== 'balanced' ? 4 : 0
     if (samples !== world.samples) {
       world.dispose()
       world.samples = samples
     }
-    renderer.setPixelRatio(ratio)
+    renderer.setPixelRatio(activeDpr)
     renderer.setSize(w, h, false)
     const s = renderer.getDrawingBufferSize(shared.resolution.value)
     world.setSize(s.x, s.y)
     cached.setSize(s.x, s.y)
     bright.setSize(Math.max(1, s.x >> 2), Math.max(1, s.y >> 2))
-    for (const rt of mirrors) rt.setSize(Math.max(1, s.x >> 1), Math.max(1, s.y >> 1))
+    const mirrorShift = qualityTier === 'balanced' ? 2 : 1
+    for (const rt of mirrors) rt.setSize(Math.max(1, s.x >> mirrorShift), Math.max(1, s.y >> mirrorShift))
     frame = 0
   }
+  function resize() {
+    const targetMax = Math.min(2, Math.max(1, window.devicePixelRatio || 1))
+    applyResolution(isCPU ? 1 : Math.min(activeDpr, targetMax))
+  }
   resize()
+
+  function governFrameTime(rawMs: number, now: number) {
+    const clampedMs = Math.max(4, Math.min(120, rawMs))
+    avgFrameMs = avgFrameMs * 0.92 + clampedMs * 0.08
+    if (isCPU) return
+    const dtSec = clampedMs * 0.001
+    if (avgFrameMs > 20.5) {
+      overBudgetSec += dtSec
+      underBudgetSec = 0
+      if (overBudgetSec > 1.4 && now - lastDprChangeAt > 2500 && activeDpr > 1.0) {
+        lastDprChangeAt = now
+        overBudgetSec = 0
+        applyResolution(Math.max(1.0, activeDpr - 0.25))
+      }
+    } else if (avgFrameMs < 13.5) {
+      underBudgetSec += dtSec
+      overBudgetSec = 0
+      const targetMax = Math.min(2, Math.max(1, window.devicePixelRatio || 1))
+      if (underBudgetSec > 3.2 && now - lastDprChangeAt > 4000 && activeDpr < targetMax - 0.05) {
+        lastDprChangeAt = now
+        underBudgetSec = 0
+        applyResolution(Math.min(targetMax, activeDpr + 0.25))
+      }
+    } else {
+      overBudgetSec = Math.max(0, overBudgetSec - dtSec * 0.5)
+      underBudgetSec = Math.max(0, underBudgetSec - dtSec * 0.5)
+    }
+  }
   // Skip sub-pixel fittings in reflections and in the shadow map. Keep the
   // vertex buffers shared and change only their index for secondary passes.
   const secondary: { mesh: T.Mesh; full: T.BufferGeometry; coarse: T.BufferGeometry }[] = []
@@ -213,6 +267,7 @@ export function pipeline(canvas: HTMLCanvasElement) {
     shared.mirrorB.value = mirrors[1].texture
     shared.mirrorC.value = mirrors[2].texture
     shared.clipAt.value = -100
+    renderer.info.reset()
     renderer.setRenderTarget(world)
     renderer.render(scene, camera)
     renderer.setRenderTarget(bright)
@@ -230,6 +285,8 @@ export function pipeline(canvas: HTMLCanvasElement) {
     trainMoving: boolean,
     orbiting: boolean,
   ) {
+    renderer.toneMappingExposure = output.material.uniforms.toneMappingExposure.value
+    renderer.info.reset()
     if (isCPU && orbiting) {
       // Skip the reflection and bloom passes until the drag or pinch ends.
       camera.layers.enableAll()
@@ -238,6 +295,8 @@ export function pipeline(canvas: HTMLCanvasElement) {
       renderer.render(scene, camera)
       shared.direct.value = false
       frame = 0
+      lastDrawCalls = renderer.info.render.calls
+      lastTriangles = renderer.info.render.triangles
       return
     }
     const moving = trainMoving && isCPU
@@ -246,7 +305,8 @@ export function pipeline(canvas: HTMLCanvasElement) {
       camera.layers.disable(2)
       camera.layers.disable(4)
     }
-    if (!isCPU || dirty || moving !== wasMoving || frame === 0) drawScene(scene, camera, dirty)
+    const drewFull = !isCPU || dirty || moving !== wasMoving || frame === 0
+    if (drewFull) drawScene(scene, camera, dirty)
     wasMoving = moving
     if (isCPU) {
       renderer.setRenderTarget(null)
@@ -266,6 +326,43 @@ export function pipeline(canvas: HTMLCanvasElement) {
     renderer.autoClear = false
     renderer.render(overlay, camera)
     renderer.autoClear = true
+    if (drewFull || lastDrawCalls === 0) {
+      lastDrawCalls = renderer.info.render.calls
+      lastTriangles = renderer.info.render.triangles
+    }
   }
-  return { resize, render, isCPU, surface: world.depthTexture }
+  const grading = {
+    exposure: output.material.uniforms.toneMappingExposure,
+    bloom: output.material.uniforms.bloom,
+    saturation: output.material.uniforms.saturation,
+    vignette: output.material.uniforms.vignette,
+    shadowTint: output.material.uniforms.shadowTint,
+    highlightTint: output.material.uniforms.highlightTint,
+    fogColor: shared.fogColor,
+    fogDensity: shared.fogDensity,
+    rimBoost: shared.rimBoost,
+    moonColor: shared.moonColor,
+    ambientBoost: shared.ambientBoost,
+    atmosphere: shared.atmosphere,
+  }
+  function getMetrics() {
+    return {
+      fps: Math.round(1000 / Math.max(1, avgFrameMs)),
+      frameMs: Number(avgFrameMs.toFixed(2)),
+      drawCalls: lastDrawCalls,
+      triangles: lastTriangles,
+      geometries: renderer.info.memory.geometries,
+      textures: renderer.info.memory.textures,
+      dpr: Number(activeDpr.toFixed(2)),
+      qualityTier,
+    }
+  }
+  function dispose() {
+    world.dispose()
+    cached.dispose()
+    bright.dispose()
+    for (const rt of mirrors) rt.dispose()
+    renderer.dispose()
+  }
+  return { resize, render, isCPU, surface: world.depthTexture, grading, governFrameTime, getMetrics, dispose }
 }

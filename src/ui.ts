@@ -99,15 +99,18 @@ export function hud(sound: Sound, view: (n: number) => void, weather: (n: number
     return select
   }
   const setCamera = picker('camera', views, view)
-  picker('weather', weathers, weather)
+  const setWeather = picker('weather', weathers, weather)
   $('.hint').innerHTML = svg('drag') + '<span>Drag to orbit</span><i></i><span>Scroll to zoom</span>'
   document.addEventListener('pointerdown', (e) => {
     if (!(e.target as Element).closest('.picker')) close()
   })
-  function toggleUI() {
+  function setHidden(hidden: boolean) {
     close()
-    panel.hidden = !panel.hidden
+    panel.hidden = hidden
     show.hidden = !panel.hidden || !matchMedia('(pointer:coarse)').matches
+  }
+  function toggleUI() {
+    setHidden(!panel.hidden)
   }
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') close()
@@ -149,5 +152,5 @@ export function hud(sound: Sound, view: (n: number) => void, weather: (n: number
     $('#status').textContent = state
   }
   report('', 0)
-  return { setCamera, report }
+  return { setCamera, setWeather, setAudio, setHidden, isHidden: () => panel.hidden, report }
 }

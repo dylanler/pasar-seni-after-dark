@@ -795,5 +795,27 @@ export function station(scene: T.Scene) {
     if (mesh instanceof T.Mesh && mesh.material.uniforms.image.value === board.led) mesh.layers.set(2)
   })
   shared.footprints.value = footprints(m)
+  // Freeze world matrices on static architectural batches for 60fps CPU overhead reduction.
+  m.updateMatrixWorld(true)
+  const hasDynamicAncestor = (obj: T.Object3D) => {
+    let cur: T.Object3D | null = obj
+    while (cur) {
+      if (
+        cur.userData.dynamic ||
+        cur.userData.walker ||
+        cur.userData.idle !== undefined ||
+        cur.userData.side !== undefined
+      )
+        return true
+      cur = cur.parent
+    }
+    return false
+  }
+  m.traverse((obj) => {
+    if (obj !== m && !hasDynamicAncestor(obj)) {
+      obj.updateMatrix()
+      obj.matrixAutoUpdate = false
+    }
+  })
   return { board: board.change, gates, sway, commuters }
 }

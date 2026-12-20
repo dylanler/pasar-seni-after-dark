@@ -9,12 +9,15 @@ import { Sound } from './sound'
 import { shared } from './light'
 import { hud } from './ui'
 import { atmosphere } from './weather'
+import { defaultTuning, MOODS, stepMoodBlend } from './moods'
+import { createEasterEggs, EASTER_EGGS } from './easterEggs'
+import { createStudioHud, type StudioPerfSnapshot } from './studio'
 
 const canvas = document.querySelector('canvas')!
 const scene = new T.Scene()
 const camera = new T.PerspectiveCamera(24, innerWidth / innerHeight, 0.1, 160)
 camera.layers.enable(1)
-const { resize, render, isCPU, surface } = pipeline(canvas)
+const { resize, render, isCPU, surface, grading, governFrameTime, getMetrics, dispose } = pipeline(canvas)
 const controls = new OrbitControls(camera, canvas)
 controls.enablePan = false
 controls.minDistance = 3
@@ -27,30 +30,90 @@ controls.enableDamping = !isCPU && !reducedMotion.matches
 reducedMotion.addEventListener('change', () => {
   controls.enableDamping = !isCPU && !reducedMotion.matches
 })
+
 const sound = new Sound()
 const sky = city(scene)
 const { board, gates, sway, commuters } = station(scene)
 const skyAspect = 2400 / 1400
 const weather = atmosphere(surface!)
+const tuning = { ...defaultTuning }
+let weatherIndex = 0
+
 const train = service(scene, sound, gates, (stage, sec) => {
   board(stage, sec)
   ui.report(stage, sec)
 })
+
 let dirty = true,
   index = 0
+
 const ui = hud(
   sound,
   changeCamera,
   (n) => {
+    weatherIndex = n
     weather.set(n)
     sound.setWeather(n)
+    sound.playUiTick()
     dirty = true
   },
   train.call,
 )
 
+const eggs = createEasterEggs(scene, sound, (egg, isNew, totalFound) => {
+  studioHud.renderEggs()
+  studioHud.showToast(
+    isNew ? `✦ KL Secret Discovered (${totalFound}/${EASTER_EGGS.length})` : `✦ KL Secret (${totalFound}/${EASTER_EGGS.length})`,
+    egg.title,
+    egg.subtitle,
+  )
+  dirty = true
+})
+
+const studioHud = createStudioHud(tuning, eggs.found, {
+  onTuningChange: () => {
+    dirty = true
+  },
+  onVolumeChange: (v) => {
+    sound.setVolume(v)
+  },
+  onTogglePhotoMode: () => togglePhotoMode(),
+  onFocusEgg: (egg) => {
+    ui.setCamera(egg.cameraPreset)
+    changeCamera(egg.cameraPreset)
+    eggs.trigger(egg.id)
+  },
+  onTriggerLightning: () => {
+    weather.triggerLightning((heavy) => sound.triggerThunder(heavy))
+    dirty = true
+  },
+  onUiTick: (bright) => sound.playUiTick(bright),
+})
+
+const studioToggleBtn = document.querySelector<HTMLButtonElement>('#studio-toggle')
+if (studioToggleBtn) studioToggleBtn.onclick = () => studioHud.toggle()
+
+function togglePhotoMode(force?: boolean) {
+  const next = force ?? !tuning.photoMode
+  studioHud.setPhotoMode(next)
+  ui.setHidden(next)
+  if (next) {
+    studioHud.showToast('PHOTO MODE · CLEAN FRAME', 'Pasar Seni After Dark', 'Press P or Esc to restore controls')
+  }
+}
+
 type Shot = { eye: T.Vector3; target: T.Vector3; fov: number }
 const vec = (x: number, y: number, z: number) => new T.Vector3(x, y, z)
+// Zero-GC scratch objects hoisted at module scope for camera spring interpolation & rumble.
+const _targetScratch = new T.Vector3()
+const _offsetScratch = new T.Vector3()
+const _eyeScratch = new T.Vector3()
+const _startSph = new T.Spherical()
+const _endSph = new T.Spherical()
+const _baseCamPos = new T.Vector3()
+const _rumbleOffset = new T.Vector3()
+const _frameShot: Shot = { eye: _eyeScratch, target: _targetScratch, fov: 24 }
+
 function preset(id: number): Shot {
   const aspect = camera.aspect
   // A steeper view along the rails gives the island more room in portrait.
@@ -104,6 +167,7 @@ const hudElement = document.querySelector('#hud')!
 function changeCamera(n: number) {
   index = n
   hudElement.classList.toggle('close-up', n > 0 && n !== 5)
+  sound.playCameraSwoosh()
   // Cancel residual orbit momentum before settling into a new lens.
   const damp = controls.enableDamping
   controls.enableDamping = false
@@ -119,7 +183,7 @@ function changeCamera(n: number) {
 
 function frameCamera(dt: number) {
   if (transition) {
-    // Closed-form critically damped spring, with the same response at any frame rate.
+    // Closed-form critically damped spring, zero heap allocations per frame.
     const { from, to } = transition
     transition.time += dt
     const tau = transition.time * 8.6
@@ -128,15 +192,17 @@ function frameCamera(dt: number) {
       apply(to)
       transition = undefined
     } else {
-      const target = from.target.clone().lerp(to.target, t)
-      // Orbit the focus on long moves so the camera never passes through it.
-      const start = new T.Spherical().setFromVector3(from.eye.clone().sub(from.target))
-      const end = new T.Spherical().setFromVector3(to.eye.clone().sub(to.target))
-      const turn = Math.atan2(Math.sin(end.theta - start.theta), Math.cos(end.theta - start.theta))
-      const radius = T.MathUtils.lerp(start.radius, end.radius, t)
-      const phi = T.MathUtils.lerp(start.phi, end.phi, t)
-      const eye = new T.Vector3().setFromSphericalCoords(radius, phi, start.theta + turn * t).add(target)
-      apply({ eye, target, fov: T.MathUtils.lerp(from.fov, to.fov, t) })
+      _targetScratch.copy(from.target).lerp(to.target, t)
+      _offsetScratch.copy(from.eye).sub(from.target)
+      _startSph.setFromVector3(_offsetScratch)
+      _offsetScratch.copy(to.eye).sub(to.target)
+      _endSph.setFromVector3(_offsetScratch)
+      const turn = Math.atan2(Math.sin(_endSph.theta - _startSph.theta), Math.cos(_endSph.theta - _startSph.theta))
+      const radius = T.MathUtils.lerp(_startSph.radius, _endSph.radius, t)
+      const phi = T.MathUtils.lerp(_startSph.phi, _endSph.phi, t)
+      _eyeScratch.setFromSphericalCoords(radius, phi, _startSph.theta + turn * t).add(_targetScratch)
+      _frameShot.fov = T.MathUtils.lerp(from.fov, to.fov, t)
+      apply(_frameShot)
     }
   } else {
     controls.dampingFactor = 1 - Math.exp(-9.5 * dt)
@@ -151,7 +217,9 @@ function frameCamera(dt: number) {
   sky.offset.x = (1 - repeat) * (0.61 + 0.248 * portrait) + (0.669 - controls.getAzimuthalAngle()) * 0.125
   sky.repeat.y = Math.min(1, skyAspect / camera.aspect + 0.071)
   sky.offset.y = (1 - sky.repeat.y) * 0.963
+  return near
 }
+
 let interacting = false,
   lastInput = -Infinity
 controls.addEventListener('change', () => {
@@ -168,7 +236,79 @@ controls.addEventListener('start', () => {
     index = 5
   }
 })
+
+// Clean tap-vs-drag detection for interactive 3D Malaysian Easter eggs
+let downX = 0,
+  downY = 0
+canvas.addEventListener('pointerdown', (e) => {
+  downX = e.clientX
+  downY = e.clientY
+})
+canvas.addEventListener('pointermove', (e) => {
+  if (interacting) return
+  const nx = (e.clientX / innerWidth) * 2 - 1
+  const ny = -(e.clientY / innerHeight) * 2 + 1
+  canvas.classList.toggle('interactive', eggs.hasHover(nx, ny, camera))
+})
+canvas.addEventListener('pointerup', (e) => {
+  if (Math.hypot(e.clientX - downX, e.clientY - downY) > 6) return
+  const nx = (e.clientX / innerWidth) * 2 - 1
+  const ny = -(e.clientY / innerHeight) * 2 + 1
+  const hit = eggs.pickAt(nx, ny, camera)
+  if (hit) eggs.trigger(hit)
+})
+
+// Responsive studio & diorama keyboard shortcuts
+window.addEventListener('keydown', (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return
+  if (e.key === 'F2' || e.key === '\\') {
+    e.preventDefault()
+    studioHud.toggle()
+    return
+  }
+  if (e.key === 'Escape' && tuning.photoMode) {
+    togglePhotoMode(false)
+    return
+  }
+  if (e.key === 'Escape' && studioHud.isOpen()) {
+    studioHud.setOpen(false)
+    return
+  }
+  if (e.repeat) return
+  const k = e.key.toLowerCase()
+  if (k >= '1' && k <= '8') {
+    const idx = Number(k) - 1
+    ui.setCamera(idx)
+    changeCamera(idx)
+  } else if (e.code === 'Space' || k === 't') {
+    e.preventDefault()
+    train.call()
+  } else if (k === 'r') {
+    weatherIndex = (weatherIndex + 1) % 3
+    ui.setWeather(weatherIndex)
+    weather.set(weatherIndex)
+    sound.setWeather(weatherIndex)
+    sound.playUiTick()
+    dirty = true
+  } else if (k === 'm') {
+    void sound.toggle().then((on) => ui.setAudio(on))
+  } else if (k === 'l') {
+    weather.triggerLightning((heavy) => sound.triggerThunder(heavy))
+    dirty = true
+  } else if (k === 'p') {
+    togglePhotoMode()
+  }
+})
+
+// Visibility hygiene: duck audio & clamp clock cleanly across tab switches
+document.addEventListener('visibilitychange', () => {
+  sound.setHidden(document.hidden)
+  if (!document.hidden) last = performance.now()
+})
+
+stepMoodBlend(tuning, grading, 0.016, true)
 apply(preset(0))
+
 window.addEventListener('resize', () => {
   camera.aspect = innerWidth / innerHeight
   camera.updateProjectionMatrix()
@@ -177,21 +317,78 @@ window.addEventListener('resize', () => {
   if (index !== 5) apply(preset(index))
   dirty = true
 })
+window.addEventListener('beforeunload', () => {
+  sound.dispose()
+  dispose()
+})
+
 let last = performance.now()
+let lastPerfPublish = -Infinity
+
+function publishPerf(now: number) {
+  const m = getMetrics()
+  const snap: StudioPerfSnapshot = {
+    fps: m.fps,
+    frameMs: m.frameMs,
+    drawCalls: m.drawCalls,
+    triangles: m.triangles,
+    geometries: m.geometries,
+    textures: m.textures,
+    dpr: m.dpr,
+    qualityTier: m.qualityTier,
+    easterEggsFound: eggs.found.size,
+    easterEggsTotal: EASTER_EGGS.length,
+    mood: MOODS[tuning.moodIndex].name,
+  }
+  ;(window as unknown as { __STUDIO_PERF__: StudioPerfSnapshot }).__STUDIO_PERF__ = snap
+  studioHud.updatePerf(snap)
+  lastPerfPublish = now
+}
+
 function animate(now: number) {
-  const dt = Math.max(0, Math.min(isCPU ? 0.7 : 0.1, (now - last) / 1000))
+  const rawMs = Math.max(0.5, now - last)
+  // Strict dt clamp <= 0.05 prevents physics/animation discontinuities on tab switch.
+  const dt = Math.min(0.05, rawMs / 1000)
   last = now
+  governFrameTime(rawMs, now)
+
   shared.t.value += dt
+  if (stepMoodBlend(tuning, grading, dt)) dirty = true
   const moving = train.update(dt)
-  frameCamera(dt)
-  weather.update()
+  const near = frameCamera(dt)
+  if (weather.update(dt, (heavy) => sound.triggerThunder(heavy))) dirty = true
+  if (eggs.update(shared.t.value, dt)) dirty = true
   if (!reducedMotion.matches) {
     sway(shared.t.value)
     commuters(shared.t.value)
   }
 
+  // Tactile micro-rumble when the 4-car RapidKL train rumbles past at close proximity
+  const speed = train.getSpeed()
+  const rumbleAmt =
+    !reducedMotion.matches && tuning.feelStrength > 0 && speed > 0.04 && near > 0.12
+      ? Math.sin(speed * Math.PI) * near * 0.018 * tuning.feelStrength
+      : 0
+
+  if (rumbleAmt > 0.0002) {
+    _baseCamPos.copy(camera.position)
+    _rumbleOffset.set(
+      Math.sin(shared.t.value * 58) * rumbleAmt,
+      Math.cos(shared.t.value * 71) * rumbleAmt * 0.85,
+      Math.sin(shared.t.value * 47) * rumbleAmt * 0.6,
+    )
+    camera.position.add(_rumbleOffset)
+  }
+
   render(scene, camera, weather.overlay, dirty, moving, dirty && now - lastInput < 190)
+
+  if (rumbleAmt > 0.0002) {
+    camera.position.copy(_baseCamPos)
+  }
+
   dirty = false
+  if (now - lastPerfPublish >= 250) publishPerf(now)
   requestAnimationFrame(animate)
 }
+
 animate(performance.now())

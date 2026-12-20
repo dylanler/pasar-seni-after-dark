@@ -33,7 +33,14 @@ export function atmosphere(surface: T.DepthTexture) {
   }
   rainGeo.setAttribute('position', new T.BufferAttribute(points, 3))
   rainGeo.setAttribute('data', new T.BufferAttribute(info, 2))
-  const uniforms = { t: shared.t, rain: shared.rain, surface: { value: surface }, trainPos: shared.trainPos }
+  const uniforms = {
+    t: shared.t,
+    rain: shared.rain,
+    surface: { value: surface },
+    trainPos: shared.trainPos,
+    atmosphere: shared.atmosphere,
+    ramlyBoost: shared.ramlyBoost,
+  }
   function lines(g: T.BufferGeometry, vertexShader: string) {
     const l = new T.LineSegments(
       g,
@@ -169,6 +176,15 @@ export function atmosphere(surface: T.DepthTexture) {
     source.push(cabX - 0.118, railY + 0.957, serviceTrack + d * 0.99)
     seed.push(3, 0, 0)
   }
+  // Tropical Klang River fireflies & warm heritage lantern embers (zero extra draw calls)
+  for (let i = 0; i < 42; i++) {
+    const atMarket = i % 3 === 0
+    const x = atMarket ? 6.5 + random() * 12.5 : 13.35 + random() * 6.6
+    const y = atMarket ? 0.6 + random() * 3.8 : streetY + 0.65 + random() * 2.8
+    const z = atMarket ? -16.2 + random() * 6.2 : -11.5 + random() * 25.0
+    source.push(x, y, z)
+    seed.push(4, random(), random())
+  }
   wisps.setAttribute('position', new T.Float32BufferAttribute(source, 3))
   wisps.setAttribute('data', new T.Float32BufferAttribute(seed, 3))
   const particles = new T.Points(
@@ -181,7 +197,7 @@ export function atmosphere(surface: T.DepthTexture) {
       blending: T.AdditiveBlending,
       vertexShader: `
       attribute vec3 data;
-      uniform float rain,t,trainPos;
+      uniform float rain,t,trainPos,atmosphere,ramlyBoost;
       uniform vec2 resolution;
       varying float kind,opacity;
       varying vec2 flow;
@@ -192,10 +208,11 @@ export function atmosphere(surface: T.DepthTexture) {
         float size;
         flow=vec2(data.y+t*.052,data.z+t*.082);
         if(kind==0.){
-          p.y+=progress*1.23;
+          float boost=1.+ramlyBoost*.95;
+          p.y+=progress*(1.23+ramlyBoost*.55);
           p.xz+=progress*vec2(.26+.17*sin(t*3.+data.z*27.),.13*cos(11.*progress+t));
-          size=.14+.86*progress;
-          opacity=sin(progress*3.14159)*.053;
+          size=(.14+.86*progress)*(1.+ramlyBoost*.25);
+          opacity=sin(progress*3.14159)*.053*boost*atmosphere;
         }else if(kind==1.){
           float phase=t*(1.83+data.z*2.)+data.y*60.;
           p+=vec3(cos(phase),-.43+sin(phase*1.73)*.28,sin(phase))*(.26+data.z*.57);
@@ -205,13 +222,19 @@ export function atmosphere(surface: T.DepthTexture) {
           progress=fract(data.y+t*.079);
           p.xz+=vec2(.36*sin(data.z*16.+t*.63),progress*1.36);
           p.y+=.12*progress;
-          opacity=(.018+.013*rain)*sin(progress*3.14159);
+          opacity=(.018+.013*rain)*sin(progress*3.14159)*atmosphere;
           size=1.86+progress*1.65;
-        }else{
+        }else if(kind==3.){
           p.x+=trainPos;
           size=1.62;
           opacity=smoothstep(.06,.73,normalize(cameraPosition-p).x);
           if(abs(p.x)>25.)opacity=0.;
+        }else{
+          float phase=t*(.72+data.z*.85)+data.y*42.;
+          p+=vec3(sin(phase)*.52,sin(phase*1.45+data.y*12.)*.38,cos(phase*.82)*.56);
+          size=.065+.042*sin(phase*2.6);
+          float pulse=.45+.55*pow(.5+.5*sin(t*(2.1+data.z*1.7)+data.y*31.),2.);
+          opacity=pulse*(.55+.35*atmosphere)*(1.-.22*max(0.,rain-1.));
         }
         vec4 view=modelViewMatrix*vec4(p,1.);
         gl_Position=projectionMatrix*view;
@@ -232,6 +255,9 @@ export function atmosphere(surface: T.DepthTexture) {
         if(kind==3.){
           a*=smoothstep(-.27,.04,gap)*(exp(-dot(q,q)*6.)+.14*exp(-abs(q.y)*38.));
           color=vec3(.39,.76,1.);
+        }else if(kind==4.){
+          a*=exp(-dot(q,q)*5.2)*smoothstep(0.,.14,gap);
+          color=vec3(1.,.82,.34);
         }else{
           a*=(1.-smoothstep(.01,1.,dot(q,q)))*smoothstep(0.,.17,gap);
           if(kind==0.||kind==2.){
@@ -287,7 +313,7 @@ export function atmosphere(surface: T.DepthTexture) {
         fragmentShader: `
         uniform sampler2D surface,grain;
         uniform mat4 projectionMatrix;
-        uniform float t,rain;
+        uniform float t,rain,atmosphere;
         uniform vec2 shape;
         uniform vec3 tint;
         varying vec3 eye,exitPoint;
@@ -312,7 +338,7 @@ export function atmosphere(surface: T.DepthTexture) {
             float mist=texture2D(grain,p.xy*.021+vec2(p.z*.04,t*.035)).r;
             density+=body*step(0.,h)*(1.-smoothstep(.31,1.,h))*(.69+mist*.44)/(1.+max(0.,h)*4.);
           }
-          gl_FragColor=vec4(tint*density*stepSize*(.06+.56*rain),1.);
+          gl_FragColor=vec4(tint*density*stepSize*(.06+.56*rain)*atmosphere,1.);
         }`,
       }),
     )
@@ -325,20 +351,52 @@ export function atmosphere(surface: T.DepthTexture) {
   for (const x of floodlights) beam(x, 7.68, 10.73, 4.69, 2.8, 0x93d9ff, 0.345)
   beam(16.74, 8.17, 2.723, 3.91, 2.04, 0xffda9b, 0.265)
   const headlights = [-1, 1].map((d) => beam(cabX, railY + 0.95, serviceTrack + d, 4.92, 1.05, 0xc6edff, 0.624, 1.342))
+  let weatherMode = 0
+  let nextBolt = 11.5
+  let boltAge = 99
   function set(n: number) {
+    weatherMode = n
     shared.rain.value = [1, 2, 0][n]
     rain.visible = rings.visible = n !== 2
     rainGeo.setDrawRange(0, n === 0 ? 16800 : count * 2)
     ringGeo.setDrawRange(0, n === 0 ? 3510 : ripples.length / 3)
+    if (n === 2) shared.lightning.value = 0
   }
-  function update() {
+  function update(dt = 0.016, onLightning?: (heavy: boolean) => void) {
     for (const h of headlights) {
       h.position.x = cabX - 0.21 + shared.trainPos.value
       h.visible = Math.abs(h.position.x) < viaductEnd
     }
     const beat = shared.t.value % 8.63
     shared.flicker.value = (beat > 4.7 && beat < 4.77) || (beat > 4.87 && beat < 4.909) ? 0.21 : 1
+    // Occasional distant monsoon sheet-lightning glint across roofs & Klang River
+    let lightningChanged = false
+    if (weatherMode !== 2) {
+      nextBolt -= dt
+      if (nextBolt <= 0) {
+        boltAge = 0
+        nextBolt = weatherMode === 1 ? 10 + Math.random() * 11 : 19 + Math.random() * 18
+        onLightning?.(weatherMode === 1)
+      }
+      if (boltAge < 0.75) {
+        boltAge += dt
+        const doublePeak =
+          Math.exp(-boltAge * 16) * 0.9 +
+          Math.exp(-Math.pow((boltAge - 0.16) * 14, 2)) * 1.05
+        shared.lightning.value = Math.min(1, doublePeak * (weatherMode === 1 ? 1.0 : 0.62))
+        lightningChanged = true
+      } else if (shared.lightning.value > 0) {
+        shared.lightning.value = 0
+        lightningChanged = true
+      }
+    }
+    return lightningChanged
+  }
+  function triggerLightning(onLightning?: (heavy: boolean) => void) {
+    boltAge = 0
+    nextBolt = weatherMode === 1 ? 10 + Math.random() * 11 : 19 + Math.random() * 18
+    onLightning?.(true)
   }
   set(0)
-  return { set, update, overlay }
+  return { set, update, triggerLightning, overlay }
 }

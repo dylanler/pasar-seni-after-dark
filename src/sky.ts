@@ -170,8 +170,8 @@ export function city(scene: T.Scene) {
       const y = 185 + i * 7
       for (let j = -3; j <= 4; j++) if (random() > 0.65) rect(c, j * 8, y, 4, 2, '#62869a')
     }
-    c.lineWidth = 3
-    c.strokeStyle = '#62c4e5'
+    c.lineWidth = 2.4
+    c.strokeStyle = '#3c8eb5aa'
     c.beginPath()
     c.moveTo(-47, 219)
     c.lineTo(14, 87)
@@ -179,8 +179,8 @@ export function city(scene: T.Scene) {
     c.lineTo(18, 207)
     c.lineTo(-53, 309)
     c.stroke()
-    c.lineWidth = 2
-    c.strokeStyle = '#91d9e3'
+    c.lineWidth = 1.6
+    c.strokeStyle = '#6db8ca88'
     c.beginPath()
     c.moveTo(14, 50)
     c.lineTo(23, 150)
@@ -188,6 +188,13 @@ export function city(scene: T.Scene) {
     c.stroke()
     halo(c, 14, 9, 23, '#ff3048')
     rect(c, 12, 7, 5, 5, '#ff6181')
+    // Soft monsoon cloud haze veiling the base & faceted flank of Merdeka 118
+    const veil = c.createLinearGradient(0, 40, 0, 460)
+    veil.addColorStop(0, '#10284552')
+    veil.addColorStop(0.55, '#0d223a66')
+    veil.addColorStop(1, '#081529a8')
+    c.fillStyle = veil
+    c.fillRect(-70, 0, 140, 465)
     c.restore()
     for (let layer = 0; layer < 3; layer++) {
       let x = -10

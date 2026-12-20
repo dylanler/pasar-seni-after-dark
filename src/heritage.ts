@@ -98,6 +98,7 @@ export function decorations(root: Model) {
     const l = shades[color].clone()
     l.position.set(x, y, z)
     l.scale.setScalar(size)
+    l.userData.dynamic = true
     root.add(l)
     lanterns.push(l)
   }

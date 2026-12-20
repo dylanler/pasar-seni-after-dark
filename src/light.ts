@@ -73,6 +73,16 @@ export const shared = {
   mirrorC: { value: null as T.Texture | null },
   resolution: { value: new T.Vector2() },
   footprints: { value: null as T.Texture | null },
+  rimBoost: { value: 1.18 },
+  fogDensity: { value: 1.0 },
+  fogColor: { value: new T.Color(0.026, 0.094, 0.178) },
+  moonColor: { value: new T.Color(0.24, 0.48, 0.82) },
+  ambientBoost: { value: new T.Color(1, 1, 1) },
+  atmosphere: { value: 1.0 },
+  lightning: { value: 0 },
+  taxiFlash: { value: 0 },
+  ramlyBoost: { value: 0 },
+  miloPulse: { value: 0 },
 }
 export function material(map?: T.Texture, transparent = false) {
   return new T.ShaderMaterial({
@@ -114,6 +124,8 @@ export function material(map?: T.Texture, transparent = false) {
       uniform vec4 lamp[${lights.length}];
       uniform vec3 power[${lights.length}];
       uniform float t,clipAt,rain,flicker,trainPos,doorLight,walker;
+      uniform float rimBoost,fogDensity,lightning,taxiFlash,ramlyBoost,miloPulse;
+      uniform vec3 fogColor,moonColor,ambientBoost;
       uniform bool direct;
       uniform sampler2D image,grain,mirrorA,mirrorB,mirrorC,footprints;
       uniform vec2 resolution;
@@ -259,10 +271,10 @@ export function material(map?: T.Texture, transparent = false) {
           rough=mix(rough,.15,puddle*min(1.,water+.33));
           vec2 slope=vec2(grit-.5,pat-.5)*mix(.064,.012,puddle);
           if(river) {
-            vec2 wave=p*vec2(4.,17.)+vec2(t*.56,-t*1.24);
-            slope=vec2(noise2(wave*.83),noise2(wave*1.38+t))*.26-.13;
-            slope+=.046*sin(p.y*8.+vec2(7.,3.)*sin(p.x*3.4)+t*2.);
-            rough=.17;
+            vec2 wave=p*vec2(2.6,10.5)+vec2(t*.38,-t*.92);
+            slope=vec2(noise2(wave*.72),noise2(wave*1.18+t*.65))*.14-.07;
+            slope+=.028*sin(p.y*5.5+vec2(5.,2.5)*sin(p.x*2.4)+t*1.65);
+            rough=.13;
           }
           n=normalize(n+vec3(slope.x,0.,slope.y));
         }
@@ -287,18 +299,27 @@ export function material(map?: T.Texture, transparent = false) {
         vec3 indirect=bilinearCubeUV(probe,n,-2.);
         vec3 env=textureCubeUV(probe,normalize(mix(ray,n,rough*rough*rough*rough)),rough).rgb;
         float outdoor=.38+.62*smoothstep(3.,9.,P.y);
-        vec3 diff=(vec3(.019,.039,.076)+indirect*.205)*outdoor;
-        diff+=vec3(.22,.45,.78)*sky*sun*(asphalt||river?.28:1.);
-        vec3 spec=env*(f0+(1.-f0)*fres*(1.-rough))*(.44+.43*outdoor);
+        vec3 diff=(vec3(.019,.039,.076)+indirect*.205)*outdoor*ambientBoost;
+        vec3 moonCol=moonColor+vec3(.34,.52,.82)*lightning;
+        diff+=moonCol*sky*(sun+.18*lightning)*(asphalt||river?.34:1.);
+        vec3 spec=env*(f0+(1.-f0)*fres*(1.-rough))*(.48+.46*outdoor);
         vec3 H=normalize(moon+v);
-        spec+=vec3(.27,.56,1.)*sun*(wet?.12:.66)*highlight(max(dot(n,H),0.),sky,NoV,dot(H,v),max(rough,.36),f0);
-        if(P.y<3.5)diff+=vec3(.052,.077,.124)*(.67+.33*n.y);
+        spec+=(moonCol*1.18)*max(sun,.22*lightning)*(wet?.22:.74)*highlight(max(dot(n,H),0.),sky,NoV,dot(H,v),max(rough,.34),f0);
+        if(P.y<3.5)diff+=vec3(.052,.077,.124)*ambientBoost*(.67+.33*n.y);
+        // Grazing Fresnel silhouette rim (cool moonlight aloft, warm street bounce below)
+        float rimMask=pow(1.-NoV,3.5)*rimBoost;
+        vec3 rimTint=mix(moonCol*1.12,vec3(1.,.58,.28),smoothstep(3.8,-3.2,P.y));
+        spec+=rimTint*rimMask*(met?.32:wet?.22:.13)*(.45+.55*outdoor+lightning*.45);
         if(mode==7.) {
-          diff+=vec3(.014,.071,.109)*(.7+.3*sin(P.x*.79));
-          // Rain washes down the standing seams, leaving bright wet edges.
+          // Deeper indigo curvature roll-off & sharper standing-seam wet speculars
+          float vaultShadow=.58+.42*smoothstep(-.45,.75,n.y+.32*n.z);
+          diff*=vaultShadow;
+          diff+=vec3(.011,.052,.088)*(.62+.38*sin(P.x*.79))*vaultShadow;
           float course=abs(fract((P.x+20.)/.86)-.5);
-          col*=.77+.23*smoothstep(.09,.29,.5-course);
+          float seam=smoothstep(.05,.24,.5-course);
+          col*=.72+.28*seam;
           col*=1.-.22*noise2(p*vec2(13.,.78));
+          spec+=vec3(.32,.56,.88)*pow(1.-NoV,2.6)*(1.-seam)*(.22+.32*rain+.4*lightning)*rimBoost;
         }
         float streak=0.;
         if(ray.y>.01 && P.y<7.86){
@@ -354,7 +375,11 @@ export function material(map?: T.Texture, transparent = false) {
           float ao=texture2D(footprints,vec2((P.x+23.)/46.,((P.z+23.)/38.+(asphalt||river?0.:mode==3.?2.:1.))/3.)).r;
           if(mode==10.)ao*=1.-.53*exp(-13.*sq(P.x-9.961)-6.*sq(P.z-walker));
           light=(light*(.82-f*.64)+ref*f*1.16)*ao*ao;
-          if(river)light=light*vec3(.26,.61,.77)+vec3(.002,.017,.033)+env*.046;
+          if(river){
+            float caustic=pow(max(0.,sin(P.x*2.8+t*1.15)*cos(P.z*1.8-t*1.45)+.45*sin((P.x-P.z)*4.2+t*1.9)),3.2);
+            float bankAo=smoothstep(13.2,14.6,P.x)*(1.-smoothstep(18.8,20.2,P.x));
+            light=light*vec3(.13,.31,.40)*(.55+.45*bankAo)+vec3(.002,.011,.020)+env*(.036+.035*lightning)+vec3(.04,.16,.22)*caustic*(.25+.42*rain);
+          }
         }
         // Warm spill from the alternating paper lanterns across the glazing.
         if(abs(P.z-10.41)<3. && P.y>-2. && P.y<4.6 && abs(P.x)<18.9){
@@ -368,14 +393,25 @@ export function material(map?: T.Texture, transparent = false) {
           vec3 cafe=P-vec3(-17.8,-1.51,9.26);
           light+=col*vec3(1.56,.67,.18)/(dot(cafe,cafe)+.64);
           vec2 headlamp=P.xz-vec2(-12.4,11.62);
-          float pool=smoothstep(-.4,.4,headlamp.x)*(1.-smoothstep(.25,1.34,abs(headlamp.y)));
-          light+=vec3(.72,.49,.21)*pool*(1.-smoothstep(2.3,4.4,headlamp.x))/(1.+.44*sq(headlamp.x)+3.*sq(P.y+3.53));
+          float pool=smoothstep(-.4,.4,headlamp.x)*(1.-smoothstep(.25,1.34+.65*taxiFlash,abs(headlamp.y)));
+          light+=vec3(.72,.49,.21)*(1.+2.6*taxiFlash)*pool*(1.-smoothstep(2.3,4.4+3.2*taxiFlash,headlamp.x))/(1.+.44*sq(headlamp.x)+3.*sq(P.y+3.53));
+        }
+        if(ramlyBoost>.01 && P.y<-.5 && P.x>3.){
+          vec3 grill=P-vec3(8.7,-2.2,7.45);
+          light+=col*vec3(2.2,.82,.22)*ramlyBoost/(dot(grill,grill)+1.1);
+        }
+        if(miloPulse>.01 && P.y>3.8 && P.x<-6.){
+          vec3 vend=P-vec3(-10.92,5.4,1.61);
+          light+=col*vec3(.18,1.95,.68)*miloPulse/(dot(vend,vend)+.9);
         }
         if(P.x<-3.7 && P.z>3. && P.y<3.77 && P.y>0.){
           light+=col*vec3(1.,.32,.062)*.36*max(0.,1.-.08*sq(P.x+6.2));
         }
-        float fog=(.048+.047*rain)*smoothstep(0.,35.,length(cameraPosition-P)-max(length(cameraPosition)-14.,0.));
-        gl_FragColor=vec4(mix(light,vec3(.028,.096,.175),fog),1.);
+        float heightMist=.022*fogDensity*(1.-smoothstep(-4.2,3.4,P.y))*(.55+.45*rain);
+        float distFog=(.048+.047*rain)*fogDensity*smoothstep(0.,35.,length(cameraPosition-P)-max(length(cameraPosition)-14.,0.));
+        float fog=clamp(distFog+heightMist,0.,.72);
+        vec3 atmoCol=fogColor+vec3(.07,.12,.22)*lightning;
+        gl_FragColor=vec4(mix(light,atmoCol,fog),1.);
       }`,
   })
 }
